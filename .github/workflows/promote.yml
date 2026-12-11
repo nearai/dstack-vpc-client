@@ -1,0 +1,125 @@
+name: Promote to Production
+
+# Sets the :prod tag of the image to an already-built image, chosen by tag or
+# digest. Nothing is rebuilt and :latest is not touched here (build.yml moves
+# it on every main build).
+#
+# :prod only ever moves through this manual, confirmation-gated workflow, so a
+# merge to main can never silently change what :prod resolves to.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'Image to promote: a tag (for example "latest" or "0.1.0") or a digest (sha256:<64 hex>)'
+        required: true
+      confirm:
+        description: 'Type "promote" to confirm setting :prod to the image above'
+        required: true
+
+env:
+  REGISTRY: docker.io
+  IMAGE_REPOSITORY: ${{ vars.DOCKER_REGISTRY_USER }}/${{ github.event.repository.name }}
+
+# Serialize :prod mutations so two promotions can't race each other.
+concurrency:
+  group: prod-image-mutation
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote to prod
+    permissions:
+      contents: read
+      attestations: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "promote" ]; then
+            echo "Confirmation input must be exactly 'promote'" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${SOURCE}" | grep -Eq '^(sha256:[0-9a-f]{64}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$'; then
+            echo "Source must be a tag or a sha256:<64 hex> digest" >&2
+            exit 1
+          fi
+
+      - name: Log in to Docker registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ vars.DOCKER_REGISTRY_USER }}
+          password: ${{ secrets.DOCKER_REGISTRY_TOKEN }}
+
+      - name: Install skopeo and jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo jq
+
+      - name: Resolve source digest
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}"
+          if [[ "${SOURCE}" == sha256:* ]]; then
+            SOURCE_REF="${IMAGE}@${SOURCE}"
+          else
+            SOURCE_REF="${IMAGE}:${SOURCE}"
+          fi
+          DIGEST=$(skopeo inspect "docker://${SOURCE_REF}" | jq -r '.Digest')
+          if [ -z "${DIGEST}" ] || [ "${DIGEST}" = "null" ]; then
+            echo "::error::Could not resolve ${SOURCE}"
+            exit 1
+          fi
+          echo "IMAGE_DIGEST=${DIGEST}" >> "$GITHUB_ENV"
+          echo "Promoting digest: ${DIGEST}"
+
+      # Gate: only promote a digest whose build provenance was produced by
+      # build.yml in this repository.
+      - name: Verify build provenance of the source image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify \
+            "oci://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}@${IMAGE_DIGEST}" \
+            --repo "${{ github.repository }}" \
+            --signer-workflow "${{ github.repository }}/.github/workflows/build.yml"
+
+      - name: Promote to :prod
+        run: |
+          set -euo pipefail
+          # Copy from the verified digest (not from a tag) so the bytes pushed
+          # to :prod are provably identical to the digest we verified.
+          skopeo copy --insecure-policy \
+            "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}@${IMAGE_DIGEST}" \
+            "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:prod"
+
+      - name: Confirm :prod resolves to the promoted digest
+        run: |
+          set -euo pipefail
+          PROD_DIGEST=$(skopeo inspect "docker://${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:prod" | jq -r '.Digest')
+          if [ "${PROD_DIGEST}" != "${IMAGE_DIGEST}" ]; then
+            echo "::error::prod resolved to ${PROD_DIGEST}, expected ${IMAGE_DIGEST}"
+            exit 1
+          fi
+          echo ":prod confirmed at ${PROD_DIGEST}"
+
+      - name: Generate promotion summary
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          {
+            echo "## ${{ env.IMAGE_REPOSITORY }} promoted"
+            echo ""
+            echo "- source: \`${SOURCE}\`"
+            echo "- promoted: \`:prod\`"
+            echo "- digest: \`${IMAGE_DIGEST}\`"
+            echo "- sigstore: https://search.sigstore.dev/?hash=${IMAGE_DIGEST}"
+          } >> "$GITHUB_STEP_SUMMARY"
